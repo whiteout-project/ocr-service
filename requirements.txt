@@ -1,7 +1,10 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 python-multipart>=0.0.18
-onnxruntime>=1.24.1
-rapidocr>=3.6.0
-pillow>=10.4.0
-numpy>=2.4.0
+# OCR stack pinned to the versions the bots are tested against. Newer rapidocr
+# defaults to PP-OCRv6, which dropped languages such as korean; these pins keep
+# the build reproducible and OCR output identical to the bot (PP-OCRv4 models).
+onnxruntime==1.26.0
+rapidocr==3.8.1
+pillow==12.2.0
+numpy==2.4.6
