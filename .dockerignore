@@ -7,4 +7,7 @@ __pycache__/
 venv/
 .venv/
 *.md
+.github
+.env.example
 docker-compose.yml
+docker-compose.prod.yml

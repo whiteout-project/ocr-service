@@ -1,0 +1,40 @@
+# Fleet / multi-host deploy: pulls the pre-built image instead of building.
+# A partner box needs only this file + .env (set OCR_IMAGE and CLOUDFLARE_TUNNEL_TOKEN).
+#   docker compose -f docker-compose.prod.yml pull
+#   docker compose -f docker-compose.prod.yml up -d
+services:
+  ocr:
+    image: ${OCR_IMAGE:?set OCR_IMAGE in .env, e.g. ghcr.io/whiteout-project/ocr-service:latest}
+    container_name: ocr-service
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    security_opt:
+      - no-new-privileges:true
+    # Tune to the box. mem holds resident engines (~250 MB each with the malloc
+    # cap); raise on a high-traffic / many-language instance.
+    mem_limit: 6g
+    pids_limit: 512
+    # No published port: cloudflared reaches ocr:8080 over the internal network,
+    # so nothing is exposed on the host. Add a ports mapping only for local access.
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - ocr
+
+  # Optional auto-update: recreates ocr when the OCR_IMAGE tag gets a new build.
+  # Tracks whatever tag OCR_IMAGE points at, so use a moving tag (:latest or a
+  # major tag) for auto-updates; a pinned :vX.Y.Z stays put. Needs the docker
+  # socket (root-equivalent on the host) - drop this block to update manually.
+  watchtower:
+    image: containrrr/watchtower
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --cleanup --interval 300 ocr-service

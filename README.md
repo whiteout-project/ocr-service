@@ -51,7 +51,32 @@ Local (dev):
     pip install -r requirements.txt
     python app.py
 
-The container runs as a non-root user and has `mem_limit` / `pids_limit` caps in `docker-compose.yml` - tune them to your box.
+The container runs as a non-root user and has `mem_limit` / `pids_limit` caps in `docker-compose.yml` - tune them to your box. All OCR models are baked into the image at build, so a box needs no model download at runtime.
+
+## Run a pre-built image (fleet / multi-host)
+
+To run the service on one or more hosts, pull the published image instead of building it. It is multi-arch (amd64 + arm64) with all OCR models baked in, so there is nothing to compile or download on the box.
+
+A box needs only `docker-compose.prod.yml` and a `.env` with `OCR_IMAGE` and `CLOUDFLARE_TUNNEL_TOKEN` set:
+
+    docker compose -f docker-compose.prod.yml pull
+    docker compose -f docker-compose.prod.yml up -d
+
+`docker-compose.prod.yml` includes the cloudflared sidecar and an optional Watchtower service that auto-updates the container when a new image is published - point `OCR_IMAGE` at a moving tag (`ghcr.io/whiteout-project/ocr-service:latest`) for that, or pin a version (`:1.0.0`) and update on your own schedule. Every box runs the same image, so OCR output is identical across hosts.
+
+### Sizing and load sharing
+
+OCR is CPU-bound, so per-box throughput scales with cores, not RAM. With the `MALLOC_ARENA_MAX=2` cap (set in the image) each resident language engine is ~250 MB, so RAM is rarely the limit. For a busy public box, set `OCR_NUM_THREADS=2` (not the default `0`, which runs one all-core job at a time and serializes requests) so several OCRs run in parallel, and give it 4-8+ vCPU. A saturated box returns `429` and the calling bot falls back to local OCR, so over-subscription degrades gracefully rather than failing.
+
+To spread load across machines on one hostname, either run the cloudflared sidecar with the **same tunnel token** on every box (Cloudflare distributes across the replicas - free, but not load-aware or weightable), or put a **Cloudflare Load Balancer** in front with each box as a health-checked, weighted origin (best for mixed-size boxes - weight the bigger hosts higher).
+
+### Releasing (maintainers)
+
+Pushing a version tag triggers the GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the multi-arch image and pushes it to GHCR:
+
+    git tag v1.0.0 && git push origin v1.0.0
+
+Image tags follow the version with the `v` dropped (`1.0.0`, `1.0`, `latest`). You can also run the workflow manually from the Actions tab to refresh `:latest`.
 
 ## Security
 
