@@ -1,0 +1,34 @@
+services:
+  ocr:
+    build: .
+    container_name: ocr-service
+    restart: unless-stopped
+    # Optional config from .env (copy .env.example); app defaults apply when unset.
+    env_file:
+      - path: .env
+        required: false
+    security_opt:
+      - no-new-privileges:true
+    # Resource caps so a CPU/RAM spike can't take down the whole host. Tune to
+    # the box; mem must hold the resident engines (~hundreds of MB each).
+    mem_limit: 3g
+    pids_limit: 512
+    # cpus: "2.0"
+    ports:
+      # Direct exposure. For a public instance prefer the cloudflared sidecar
+      # below (drop this published port and let the tunnel reach ocr:8080 over
+      # the internal network) so no host port is open to the internet.
+      - "8080:8080"
+
+  # Recommended for public/remote bots: a Cloudflare Tunnel sidecar. No inbound
+  # port, TLS at the edge, and you can gate it with Cloudflare Access service
+  # tokens. In the dashboard, point the public hostname at http://ocr:8080 - the
+  # ocr service name resolves on this compose network. If you run cloudflared 
+  # outside this compose, it's http://localhost:8080 (or the host) instead.
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: cloudflared
+  #   restart: unless-stopped
+  #   command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+  #   depends_on:
+  #     - ocr
