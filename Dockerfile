@@ -18,7 +18,7 @@ RUN python -c "import numpy as np; from rapidocr import RapidOCR, LangRec; b=np.
 # Run as a non-root user. The models now live in RapidOCR's package dir, so it
 # (and /app) must be owned by the user.
 RUN MODELS="$(python -c 'import rapidocr, os; print(os.path.join(os.path.dirname(rapidocr.__file__), "models"))')" \
-    && mkdir -p "$MODELS" \
+    && mkdir -p "$MODELS" /app/db \
     && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser "$MODELS" /app
 USER appuser

@@ -12,14 +12,20 @@ Requests authenticate with an X-API-Key header (see SHARED_OCR_KEY below).
 import asyncio
 import hmac
 import io
+import logging
 import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import numpy as np
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from PIL import Image
 from rapidocr import RapidOCR, LangRec
+
+logger = logging.getLogger(__name__)
 
 # Cap decoded pixels so a crafted file can't expand to billions and OOM the box.
 Image.MAX_IMAGE_PIXELS = 25_000_000
@@ -62,6 +68,77 @@ ALLOWED_LANGS = {"en", "ch", "japan", "korean", "chinese_cht",
 
 # Only the formats real screenshots use, to shrink Pillow's parser surface.
 ALLOWED_FORMATS = {"PNG", "JPEG", "WEBP", "BMP"}
+
+# Persistent per-day usage counters so /metrics survives restarts (mount db/ as a
+# volume). Best-effort: any DB error is logged, never fails a request. Each call
+# opens its own short-lived connection, so nothing is shared across threads.
+USAGE_DB_PATH = os.environ.get("USAGE_DB_PATH", "db/usage.sqlite").strip()
+# Only these are counted, so random 404 probes can't bloat the counter table.
+_COUNTED_PATHS = {"/ocr", "/ocr/boxes"}
+
+
+@contextmanager
+def _usage_conn():
+    """A short-lived counter-DB connection, always closed on exit."""
+    conn = sqlite3.connect(USAGE_DB_PATH, timeout=30.0)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _init_usage_db() -> None:
+    """Create the db/ dir and counter table once at startup; best-effort."""
+    if not USAGE_DB_PATH:
+        return
+    try:
+        os.makedirs(os.path.dirname(USAGE_DB_PATH) or ".", exist_ok=True)
+        with _usage_conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS usage_daily ("
+                "day TEXT NOT NULL, endpoint TEXT NOT NULL, status INTEGER NOT NULL, "
+                "lang TEXT NOT NULL DEFAULT '', count INTEGER NOT NULL DEFAULT 0, "
+                "PRIMARY KEY (day, endpoint, status, lang))")
+            conn.commit()
+    except Exception as exc:
+        logger.error(f"usage DB init failed: {exc}")
+        print(f"usage DB init failed: {exc}")
+
+
+def _record_usage(endpoint: str, status: int, lang: str) -> None:
+    """Bump today's (endpoint, status, lang) counter by one; best-effort."""
+    if not USAGE_DB_PATH:
+        return
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        with _usage_conn() as conn:
+            conn.execute(
+                "INSERT INTO usage_daily (day, endpoint, status, lang, count) "
+                "VALUES (?, ?, ?, ?, 1) ON CONFLICT(day, endpoint, status, lang) "
+                "DO UPDATE SET count = count + 1",
+                (day, endpoint, status, lang))
+            conn.commit()
+    except Exception as exc:
+        logger.error(f"usage record failed: {exc}")
+        print(f"usage record failed: {exc}")
+
+
+def _read_usage():
+    """All counter rows, or None if tracking is disabled/unavailable."""
+    if not USAGE_DB_PATH:
+        return None
+    try:
+        with _usage_conn() as conn:
+            return conn.execute(
+                "SELECT day, endpoint, status, lang, count FROM usage_daily").fetchall()
+    except Exception as exc:
+        logger.error(f"usage read failed: {exc}")
+        print(f"usage read failed: {exc}")
+        return None
+
+
+_init_usage_db()
 
 
 class UnsupportedImageError(Exception):
@@ -157,10 +234,29 @@ async def _limit_body(request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _count_usage(request, call_next):
+    """Record each counted request's endpoint/status/lang after it resolves."""
+    response = await call_next(request)
+    path = request.url.path
+    if path in _COUNTED_PATHS:
+        await run_in_threadpool(_record_usage, path, response.status_code,
+                                getattr(request.state, "ocr_lang", ""))
+    return response
+
+
 def _check_auth(api_key: "str | None") -> None:
     # Constant-time compare so the key can't be recovered by timing.
     if not hmac.compare_digest(api_key or "", OCR_TOKEN):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+async def _prepare(request: Request, image: UploadFile, lang: str,
+                   api_key: "str | None") -> bytes:
+    """Auth, note the (bounded) lang for /metrics, and read the upload."""
+    _check_auth(api_key)
+    request.state.ocr_lang = lang if lang in ALLOWED_LANGS else "other"
+    return await image.read()
 
 
 async def _ocr_guarded(fn, data: bytes, lang: str):
@@ -178,6 +274,9 @@ async def _ocr_guarded(fn, data: bytes, lang: str):
         raise HTTPException(status_code=400, detail="undecodable image")
     except UnsupportedImageError as exc:
         raise HTTPException(status_code=400, detail=f"unsupported image format: {exc}")
+    except OSError:
+        # Truncated / corrupt-body images raise here mid-decode; treat as bad input.
+        raise HTTPException(status_code=400, detail="corrupt image")
     finally:
         _in_flight -= 1
 
@@ -189,19 +288,45 @@ def health():
             "in_flight": _in_flight}
 
 
+@app.get("/metrics")
+def metrics():
+    """Aggregate usage counters (totals, today, per day/status/endpoint/lang)."""
+    rows = _read_usage()
+    if rows is None:
+        return {"enabled": False}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    total = today_total = 0
+    by_day: "dict[str, int]" = {}
+    by_status: "dict[str, int]" = {}
+    by_endpoint: "dict[str, int]" = {}
+    by_lang: "dict[str, int]" = {}
+    for day, endpoint, status, lang, count in rows:
+        total += count
+        if day == today:
+            today_total += count
+        by_day[day] = by_day.get(day, 0) + count
+        by_status[str(status)] = by_status.get(str(status), 0) + count
+        by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + count
+        if lang:
+            by_lang[lang] = by_lang.get(lang, 0) + count
+    return {"enabled": True, "total": total, "today": today_total,
+            "by_day": dict(sorted(by_day.items())[-30:]), "by_status": by_status,
+            "by_endpoint": by_endpoint, "by_lang": by_lang}
+
+
 @app.post("/ocr")
-async def ocr(image: UploadFile = File(...), lang: str = Form(DEFAULT_LANG),
+async def ocr(request: Request, image: UploadFile = File(...),
+              lang: str = Form(DEFAULT_LANG),
               x_api_key: str = Header(None, alias="X-API-Key")):
-    _check_auth(x_api_key)
-    data = await image.read()
+    data = await _prepare(request, image, lang, x_api_key)
     return {"text": await _ocr_guarded(_text, data, lang)}
 
 
 @app.post("/ocr/boxes")
-async def ocr_boxes(image: UploadFile = File(...), lang: str = Form(DEFAULT_LANG),
+async def ocr_boxes(request: Request, image: UploadFile = File(...),
+                    lang: str = Form(DEFAULT_LANG),
                     x_api_key: str = Header(None, alias="X-API-Key")):
-    _check_auth(x_api_key)
-    data = await image.read()
+    data = await _prepare(request, image, lang, x_api_key)
     return {"results": await _ocr_guarded(_boxed, data, lang)}
 
 

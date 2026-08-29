@@ -16,6 +16,10 @@ services:
     # cap); raise on a high-traffic / many-language instance.
     mem_limit: 6g
     pids_limit: 512
+    # Persists usage counters (see GET /metrics) across restarts and Watchtower
+    # auto-updates, which recreate the container.
+    volumes:
+      - ocr-usage:/app/db
     # No published port: cloudflared reaches ocr:8080 over the internal network,
     # so nothing is exposed on the host. Add a ports mapping only for local access.
 
@@ -38,3 +42,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     command: --cleanup --interval 300 ocr-service
+
+volumes:
+  ocr-usage:

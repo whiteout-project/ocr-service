@@ -21,6 +21,7 @@ The bot ships with a **baked-in shared key** (sent as `X-API-Key`), so it can ca
 - `POST /ocr` - form `image` (file) + `lang` -> `{"text": "..."}`
 - `POST /ocr/boxes` - form `image` (file) + `lang` -> `{"results": [{"text": ..., "box": [[x,y],...]}, ...]}`
 - `GET /health` -> `{"ok": true, "langs_loaded": [...], "concurrency": N, "max_queue": N, "in_flight": N}`
+- `GET /metrics` -> usage counters: `{"total": N, "today": N, "by_day": {...}, "by_status": {...}, "by_endpoint": {...}, "by_lang": {...}}`
 
 All `POST` requests must carry the `X-API-Key` header. Other responses you may see: `400` (unsupported/undecodable/oversized-by-pixels image), `401` (bad/missing key), `413` (body over `MAX_UPLOAD_BYTES`), `429` (queue full - retry shortly).
 
@@ -34,6 +35,11 @@ All `POST` requests must carry the `X-API-Key` header. Other responses you may s
 - `MAX_UPLOAD_BYTES` - reject larger request bodies before decoding (default 15 MB).
 - `OCR_MAX_QUEUE` - max requests in flight before new ones get `429` (default 16).
 - `PORT` - only used when running `python app.py` directly (default 8080).
+- `USAGE_DB_PATH` - SQLite file backing `GET /metrics` (default `db/usage.sqlite`, kept in the mounted `db/` volume so counts survive restarts). Set empty to turn usage tracking off.
+
+## Usage metrics
+
+`GET /metrics` reports how much the service is being used, aggregated per day and persisted in a small SQLite file (`db/usage.sqlite`). Both compose files mount a `db/` volume so the counts survive restarts and Watchtower auto-updates. It counts every `/ocr` and `/ocr/boxes` request (including `401`/`429`), broken down by day, HTTP status, endpoint, and language; there is no per-bot attribution (all bots share one key). Like `/health` it needs no API key, so keep it behind the tunnel with the rest of the service. Set `USAGE_DB_PATH=` empty to disable.
 
 ## Run
 
@@ -64,19 +70,32 @@ A box needs only `docker-compose.prod.yml` and a `.env` with `OCR_IMAGE` and `CL
 
 `docker-compose.prod.yml` includes the cloudflared sidecar and an optional Watchtower service that auto-updates the container when a new image is published - point `OCR_IMAGE` at a moving tag (`ghcr.io/whiteout-project/ocr-service:latest`) for that, or pin a version (`:1.0.0`) and update on your own schedule. Every box runs the same image, so OCR output is identical across hosts.
 
+### Deploy and update with the helper scripts
+
+Two scripts wrap the commands above (both run as root, pull the published image, and exit - they never build on the box):
+
+- **`start-prod.sh`** - first-time bring-up: pulls the image and starts the containers as daemons. Re-run any time; it is idempotent.
+- **`update-prod.sh`** - pulls the latest image and recreates the container only if it changed, then reports whether anything updated and prunes the old image. This is the manual equivalent of the Watchtower sidecar - use it if you dropped Watchtower or prefer to update on your own schedule.
+
+```
+chmod +x start-prod.sh update-prod.sh
+./start-prod.sh     # first deploy
+./update-prod.sh    # later, to pull a new release
+```
+
+**Publishing a new version** happens from your dev machine, not the box: push a version tag and CI ([.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml)) builds and pushes the multi-arch image to GHCR.
+
+```
+git tag v1.0.1 && git push --tags
+```
+
+Boxes on `:latest` then pick it up via Watchtower automatically, or on the next `./update-prod.sh`. If the GHCR package is private, run `docker login ghcr.io` once on each box first.
+
 ### Sizing and load sharing
 
 OCR is CPU-bound, so per-box throughput scales with cores, not RAM. With the `MALLOC_ARENA_MAX=2` cap (set in the image) each resident language engine is ~250 MB, so RAM is rarely the limit. For a busy public box, set `OCR_NUM_THREADS=2` (not the default `0`, which runs one all-core job at a time and serializes requests) so several OCRs run in parallel, and give it 4-8+ vCPU. A saturated box returns `429` and the calling bot falls back to local OCR, so over-subscription degrades gracefully rather than failing.
 
 To spread load across machines on one hostname, either run the cloudflared sidecar with the **same tunnel token** on every box (Cloudflare distributes across the replicas - free, but not load-aware or weightable), or put a **Cloudflare Load Balancer** in front with each box as a health-checked, weighted origin (best for mixed-size boxes - weight the bigger hosts higher).
-
-### Releasing (maintainers)
-
-Pushing a version tag triggers the GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the multi-arch image and pushes it to GHCR:
-
-    git tag v1.0.0 && git push origin v1.0.0
-
-Image tags follow the version with the `v` dropped (`1.0.0`, `1.0`, `latest`). You can also run the workflow manually from the Actions tab to refresh `:latest`.
 
 ## Security
 
