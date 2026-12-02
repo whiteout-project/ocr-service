@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import numpy as np
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.datastructures import Headers
 from fastapi.responses import JSONResponse
 from PIL import Image
 from rapidocr import RapidOCR, LangRec
@@ -220,18 +221,54 @@ def _boxed(image_bytes: bytes, lang: str) -> list:
 app = FastAPI(title="OCR service")
 
 
-@app.middleware("http")
-async def _limit_body(request, call_next):
-    """Reject oversized uploads up front, before the body is parsed/spooled."""
-    cl = request.headers.get("content-length")
-    if cl is not None:
-        try:
-            oversize = int(cl) > MAX_UPLOAD_BYTES
-        except ValueError:
-            return JSONResponse({"detail": "invalid content-length"}, status_code=400)
-        if oversize:
-            return JSONResponse({"detail": "image too large"}, status_code=413)
-    return await call_next(request)
+def _upload_rejection(headers: Headers) -> "JSONResponse | None":
+    """The error for a bad key or declared size, or None if the upload may be read."""
+    if not _key_matches(headers.get("x-api-key")):
+        return JSONResponse({"detail": "invalid or missing API key"}, status_code=401)
+    declared = headers.get("content-length")
+    if declared is None:
+        return None
+    try:
+        oversize = int(declared) > MAX_UPLOAD_BYTES
+    except ValueError:
+        return JSONResponse({"detail": "invalid content-length"}, status_code=400)
+    return JSONResponse({"detail": "image too large"}, status_code=413) if oversize else None
+
+
+def _limited_receive(receive):
+    """Count body bytes as they arrive, since a chunked upload declares no size."""
+    received = 0
+
+    async def limited():
+        nonlocal received
+        message = await receive()
+        received += len(message.get("body", b""))
+        if received > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="image too large")
+        return message
+
+    return limited
+
+
+class _UploadGuard:
+    """Checks key and size first, because FastAPI reads the upload before an endpoint runs."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] not in _COUNTED_PATHS:
+            await self.app(scope, receive, send)
+            return
+        rejection = _upload_rejection(Headers(scope=scope))
+        if rejection is not None:
+            await rejection(scope, receive, send)
+            return
+        await self.app(scope, _limited_receive(receive), send)
+
+
+# Added before _count_usage so rejected uploads are still counted.
+app.add_middleware(_UploadGuard)
 
 
 @app.middleware("http")
@@ -245,9 +282,13 @@ async def _count_usage(request, call_next):
     return response
 
 
-def _check_auth(api_key: "str | None") -> None:
+def _key_matches(api_key: "str | None") -> bool:
     # Constant-time compare so the key can't be recovered by timing.
-    if not hmac.compare_digest(api_key or "", OCR_TOKEN):
+    return hmac.compare_digest((api_key or "").encode(), OCR_TOKEN.encode())
+
+
+def _check_auth(api_key: "str | None") -> None:
+    if not _key_matches(api_key):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 

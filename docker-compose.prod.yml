@@ -33,7 +33,7 @@ services:
 
   # Optional auto-update: recreates ocr when the OCR_IMAGE tag gets a new build.
   # Tracks whatever tag OCR_IMAGE points at, so use a moving tag (:latest or a
-  # major tag) for auto-updates; a pinned :vX.Y.Z stays put. Needs the docker
+  # minor tag like :1.0) for auto-updates; a pinned :X.Y.Z stays put. Needs the docker
   # socket (root-equivalent on the host) - drop this block to update manually.
   watchtower:
     image: containrrr/watchtower
